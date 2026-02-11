@@ -1,0 +1,37 @@
+
+services:
+  gateway:
+    build: .
+    container_name: my-gateway
+    networks:
+      - internal-net
+    ports:
+      - "8000:8000" 
+    environment:
+      - REDIS_URL=redis://redis:6379 
+      - PYTHONUNBUFFERED=1
+    init: true  
+    depends_on:
+       redis:
+        condition: service_healthy   
+    env_file:
+    - .env 
+  redis:
+    image: "redis:7.2"  
+    container_name: my-redis
+    restart: unless-stopped
+    networks: 
+      - internal-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s     
+      timeout: 3s      
+      retries: 30      
+      start_period: 5s  
+    volumes:
+      - redis_data:/data
+networks:
+  internal-net:
+    driver: bridge
+volumes:
+  redis_data:
