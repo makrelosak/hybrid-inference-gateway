@@ -14,7 +14,8 @@ limit = asyncio.Semaphore(3)
 class TaskRequest(BaseModel):
     id: int
     prompt: str
-    provider: str
+    provider: str = "CLOUD"
+    model: str = "tinyllama"
 
 DEFAULT_PROVIDER_MODE = os.getenv("DEFAULT_PROVIDER_MODE", "CLOUD") # CLOUD or LOCAL
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -42,7 +43,7 @@ async def lifespan(app: FastAPI):
                     id=int(tid), 
                     prompt=task_data.get("prompt", "")
                 )
-                asyncio.create_task(process_task(recovered_task, limit))
+                asyncio.create_task(process_task(recovered_task, recovered_task.model, limit))
 
     except Exception as e:
         print(f"XXXX Lifespan error: {type(e).__name__}: {e}")
@@ -52,7 +53,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-async def get_ai_response(prompt: str):
+async def get_ai_cloud_response(prompt: str, model: str):
         API_URL = "https://router.huggingface.co/v1/chat/completions"
         headers = {"Authorization": f"Bearer {os.environ['HF_TOKEN']}"}
         payload = {
@@ -62,48 +63,69 @@ async def get_ai_response(prompt: str):
                     "content": prompt
                 }
             ],
-            "model": "openai/gpt-oss-120b:fastest",
+            "model": model #"openai/gpt-oss-120b:fastest"
         }
         async with httpx.AsyncClient() as client:
             response = await client.post(API_URL, headers=headers, json=payload, timeout=5.0)
             return response.json()["choices"][0]["message"]["content"]
 
 
+async def get_ai_local_response(prompt: str, model: str):
+        LOCAL_URL = "http://ollama-local:11434/api/generate"
+        payload = {
+                    "model": model,#"tinyllama"
+                    "prompt": prompt,
+                    "stream": False
+            }
+        async with httpx.AsyncClient() as client:
+            try:
+                response = await client.post(LOCAL_URL, json=payload, timeout=120.0)
+                if response.status_code == 404:
+                    return f"Error: Model '{model}' not found in Ollama. Please pull it first."
+                response.raise_for_status()
+                result = response.json()
+                return result.get("response", "No output from model.")
+            
+            except httpx.ConnectError:
+                return "Error: Could not connect to Ollama. Is the container running?"
+            except Exception as e:
+                return f"Local inference error: {str(e)}"
+
+
 # Main worker logic: handles external API calls and updates task state
 
-async def process_task(task: TaskRequest, limit: asyncio.Semaphore):
+async def process_task(task: TaskRequest, model: str, limit: asyncio.Semaphore):
     if task.provider == "":
         task.provider = DEFAULT_PROVIDER_MODE
 
     async with limit:
-            print("Processing task ID: ", task.id)
-            await db.hset(f"T{task.id}", mapping={"status": "processing", "prompt": task.prompt, "provider:": task.provider})
             retries = 0 
-            #Just simulating for now a task taking too long
-            print(f"⏳ Starting hard task {task.id}...")
-            await asyncio.sleep(10)
-            while True:    
+            if task.provider == "LOCAL":
+                inference_func =  get_ai_local_response
+                current_status = "processing_local"
+            else:
+                inference_func = get_ai_cloud_response
+                current_status = "processing_cloud"    
+            while True:
                 try:
-                    retries +=1
-                    #Simulating GPU failure - less than 2 means GPU failed or got disconnected, just for testing purpose
-                    value = random.randint(0,10)
-                    print(value)
-                    if value < 2:
-                        raise Exception("GPU disconnected")
-                    
-                    else:
-                        response = await get_ai_response(task.prompt)
-                        print(f"✅ Task {task.id} saved to Redis")
-                        await db.hset(f"T{task.id}", mapping={"status": "Completed", "prompt": task.prompt, "response": response})
-                        await db.sadd("finished_tasks", task.id)
-                        break
+                    print(f"Processing {task.provider} - task ID:  {task.id}")
+                    await db.hset(f"T{task.id}", 
+                                   mapping={"status": current_status, "prompt": task.prompt, "provider": task.provider})
+                    print(f"Task T{task.id} saved to redis")
+                    response = await inference_func(task.prompt, model)
+                    await db.hset(f"T{task.id}", 
+                                   mapping={"status": "finished", "prompt": task.prompt, "provider": task.provider, "response": response})
+                     
+                    await db.sadd(f"finished_tasks", f"T{task.id}")
+                    print(f"Task T{task.id}  finished")
+                    break
                 except Exception as e:
-                    print(f"GPU disconnected, processing failed: {e}")
-                    await asyncio.sleep(2*retries)
-                    if retries> 3:
-                        await db.hset(f"T{task.id}", mapping={"status": "Failed", "prompt": task.prompt, "response":  f"Failed after {retries} attempts, last error: {e} "})
+                    if retries > 3: 
+                        print("Task failed after 3 attempts... ")
+                        print(e)
+                        await db.hset(f"T{task.id}", mapping={"status": "failed", "prompt": task.prompt, "provider": task.provider})
                         break
-
+                    retries += 1 
 
 @app.post('/api/submit-task')
 async def submit_task(task: TaskRequest):
@@ -114,7 +136,7 @@ async def submit_task(task: TaskRequest):
             "prompt": task.prompt
         })
         
-        asyncio.create_task(process_task(task, limit))
+        asyncio.create_task(process_task(task, task.model,limit))
         
         return {"status": "Task sent successfully", "task_id": task.id}
     except Exception as e: 
